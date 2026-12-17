@@ -1,0 +1,22 @@
+# Python bytecode & cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Build outputs & local launcher
+VolumeMusicControl.exe
+VolumeMusicControl.exe.sha256
+VolumeMusicControl.lnk
+
+# Local user configuration (use config.example.json as template)
+config.json
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# Editor & OS artifacts
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db

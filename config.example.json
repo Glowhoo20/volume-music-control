@@ -1,0 +1,31 @@
+{
+  "StepPercent": 2,
+  "InterceptMute": false,
+  "FallbackToSystemVolume": false,
+  "ShowOsd": true,
+  "ShowTrackInOsd": true,
+  "PassthroughModifier": "Shift",
+  "TargetProcesses": [
+    "spotify",
+    "youtube music",
+    "youtube-music-desktop-app",
+    "youtubemusic",
+    "ytmdesktop",
+    "youtube music desktop app",
+    "pear-desktop"
+  ],
+  "MatchBrowserByWindowTitle": true,
+  "BrowserProcesses": [
+    "chrome",
+    "msedge",
+    "brave",
+    "opera",
+    "vivaldi",
+    "firefox",
+    "zen"
+  ],
+  "BrowserWindowTitleKeywords": [
+    "youtube music",
+    "spotify"
+  ]
+}
