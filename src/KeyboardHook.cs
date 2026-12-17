@@ -26,10 +26,6 @@ namespace VolumeMusicControl
         private const int VK_CONTROL = 0x11;
         private const int VK_MENU = 0x12;
 
-        private const uint VK_VOLUME_MUTE = 0xAD;
-        private const uint VK_VOLUME_DOWN = 0xAE;
-        private const uint VK_VOLUME_UP = 0xAF;
-
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
 
@@ -51,19 +47,83 @@ namespace VolumeMusicControl
         private bool _swallowedVolDown;
         private bool _swallowedVolMute;
 
+        private int _upVk;
+        private int _upModMask;
+        private int _downVk;
+        private int _downModMask;
+        private int _muteVk;
+        private int _muteModMask;
+        private int _passthroughModMask;
+        private string _passthroughModifier;
+        private volatile bool _isCapturePaused;
+
         public bool IsEnabled { get; set; }
         public bool InterceptMute { get; set; }
-        public string PassthroughModifier { get; set; }
+
+        public bool IsCapturePaused
+        {
+            get { return _isCapturePaused; }
+            set { _isCapturePaused = value; }
+        }
+
+        public string PassthroughModifier
+        {
+            get { return _passthroughModifier; }
+            set
+            {
+                _passthroughModifier = value;
+                _passthroughModMask = KeyBindingHelper.ModifierNameToMask(value);
+            }
+        }
 
         public event Action<VolumeKeyAction> VolumeKeyPressed;
 
         public KeyboardHook()
         {
             IsEnabled = true;
-            InterceptMute = false;
+            InterceptMute = true;
+            _upVk = KeyBindingHelper.VkVolumeUp;
+            _upModMask = KeyBindingHelper.ModNone;
+            _downVk = KeyBindingHelper.VkVolumeDown;
+            _downModMask = KeyBindingHelper.ModNone;
+            _muteVk = KeyBindingHelper.VkVolumeMute;
+            _muteModMask = KeyBindingHelper.ModNone;
             PassthroughModifier = "Shift";
             _proc = new LowLevelKeyboardProc(HookCallback);
             _hookHandle = IntPtr.Zero;
+        }
+
+        public void ApplyBindings(AppConfig config)
+        {
+            if (config == null)
+            {
+                return;
+            }
+
+            int upVk;
+            int upMod;
+            KeyBindingHelper.ParseBinding(config.KeyVolumeUp, KeyBindingHelper.VkVolumeUp, out upVk, out upMod);
+
+            int downVk;
+            int downMod;
+            KeyBindingHelper.ParseBinding(config.KeyVolumeDown, KeyBindingHelper.VkVolumeDown, out downVk, out downMod);
+
+            int muteVk;
+            int muteMod;
+            KeyBindingHelper.ParseBinding(config.KeyVolumeMute, KeyBindingHelper.VkVolumeMute, out muteVk, out muteMod);
+
+            _upVk = upVk;
+            _upModMask = upMod;
+            _downVk = downVk;
+            _downModMask = downMod;
+            _muteVk = muteVk;
+            _muteModMask = muteMod;
+            InterceptMute = config.InterceptMute;
+            PassthroughModifier = config.PassthroughModifier;
+
+            _swallowedVolUp = false;
+            _swallowedVolDown = false;
+            _swallowedVolMute = false;
         }
 
         public void Install()
@@ -112,13 +172,13 @@ namespace VolumeMusicControl
             switch (action)
             {
                 case VolumeKeyAction.VolumeUp:
-                    vk = (byte)VK_VOLUME_UP;
+                    vk = (byte)KeyBindingHelper.VkVolumeUp;
                     break;
                 case VolumeKeyAction.VolumeDown:
-                    vk = (byte)VK_VOLUME_DOWN;
+                    vk = (byte)KeyBindingHelper.VkVolumeDown;
                     break;
                 case VolumeKeyAction.VolumeMute:
-                    vk = (byte)VK_VOLUME_MUTE;
+                    vk = (byte)KeyBindingHelper.VkVolumeMute;
                     break;
                 default:
                     throw new ArgumentOutOfRangeException("action");
@@ -133,6 +193,11 @@ namespace VolumeMusicControl
         {
             if (nCode >= 0)
             {
+                if (_isCapturePaused)
+                {
+                    return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+                }
+
                 int msg = wParam.ToInt32();
                 bool isKeyDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
                 bool isKeyUp = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
@@ -146,21 +211,21 @@ namespace VolumeMusicControl
                         return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
                     }
 
-                    uint vkCode = hookStruct.vkCode;
+                    int vkCode = unchecked((int)hookStruct.vkCode);
 
                     if (isKeyUp)
                     {
-                        if (vkCode == VK_VOLUME_UP && _swallowedVolUp)
+                        if (vkCode == _upVk && _swallowedVolUp)
                         {
                             _swallowedVolUp = false;
                             return (IntPtr)1;
                         }
-                        if (vkCode == VK_VOLUME_DOWN && _swallowedVolDown)
+                        if (vkCode == _downVk && _swallowedVolDown)
                         {
                             _swallowedVolDown = false;
                             return (IntPtr)1;
                         }
-                        if (vkCode == VK_VOLUME_MUTE && _swallowedVolMute)
+                        if (vkCode == _muteVk && _swallowedVolMute)
                         {
                             _swallowedVolMute = false;
                             return (IntPtr)1;
@@ -174,38 +239,66 @@ namespace VolumeMusicControl
                         return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
                     }
 
-                    bool isVolumeUp = (vkCode == VK_VOLUME_UP);
-                    bool isVolumeDown = (vkCode == VK_VOLUME_DOWN);
-                    bool isVolumeMute = (vkCode == VK_VOLUME_MUTE && InterceptMute);
+                    int curMods = GetCurrentModifierMask();
 
-                    if (isVolumeUp || isVolumeDown || isVolumeMute)
+                    bool matched = false;
+                    VolumeKeyAction matchedAction = VolumeKeyAction.VolumeUp;
+                    int matchedReqMods = -1;
+
+                    if (vkCode == _upVk && (curMods & _upModMask) == _upModMask)
                     {
-                        if (IsPassthroughModifierPressed())
+                        matched = true;
+                        matchedAction = VolumeKeyAction.VolumeUp;
+                        matchedReqMods = _upModMask;
+                    }
+
+                    if (vkCode == _downVk && (curMods & _downModMask) == _downModMask)
+                    {
+                        if (!matched || CountBits(_downModMask) > CountBits(matchedReqMods))
+                        {
+                            matched = true;
+                            matchedAction = VolumeKeyAction.VolumeDown;
+                            matchedReqMods = _downModMask;
+                        }
+                    }
+
+                    if (InterceptMute && vkCode == _muteVk && (curMods & _muteModMask) == _muteModMask)
+                    {
+                        if (!matched || CountBits(_muteModMask) > CountBits(matchedReqMods))
+                        {
+                            matched = true;
+                            matchedAction = VolumeKeyAction.VolumeMute;
+                            matchedReqMods = _muteModMask;
+                        }
+                    }
+
+                    if (matched)
+                    {
+                        int passthroughMask = _passthroughModMask;
+                        if (passthroughMask != KeyBindingHelper.ModNone &&
+                            (matchedReqMods & passthroughMask) == 0 &&
+                            (curMods & passthroughMask) == passthroughMask)
                         {
                             return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
                         }
 
-                        VolumeKeyAction action;
-                        if (isVolumeUp)
+                        if (matchedAction == VolumeKeyAction.VolumeUp)
                         {
                             _swallowedVolUp = true;
-                            action = VolumeKeyAction.VolumeUp;
                         }
-                        else if (isVolumeDown)
+                        else if (matchedAction == VolumeKeyAction.VolumeDown)
                         {
                             _swallowedVolDown = true;
-                            action = VolumeKeyAction.VolumeDown;
                         }
                         else
                         {
                             _swallowedVolMute = true;
-                            action = VolumeKeyAction.VolumeMute;
                         }
 
                         Action<VolumeKeyAction> handler = VolumeKeyPressed;
                         if (handler != null)
                         {
-                            handler(action);
+                            handler(matchedAction);
                         }
 
                         return (IntPtr)1;
@@ -216,33 +309,40 @@ namespace VolumeMusicControl
             return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
         }
 
-        private bool IsPassthroughModifierPressed()
+        private static int GetCurrentModifierMask()
         {
-            string modifier = PassthroughModifier;
-            if (string.IsNullOrEmpty(modifier))
+            int mask = KeyBindingHelper.ModNone;
+            if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)
             {
-                return false;
+                mask |= KeyBindingHelper.ModCtrl;
             }
+            if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
+            {
+                mask |= KeyBindingHelper.ModAlt;
+            }
+            if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
+            {
+                mask |= KeyBindingHelper.ModShift;
+            }
+            return mask;
+        }
 
-            int vk;
-            if (string.Equals(modifier, "Shift", StringComparison.OrdinalIgnoreCase))
+        private static int CountBits(int mask)
+        {
+            int count = 0;
+            if ((mask & KeyBindingHelper.ModCtrl) != 0)
             {
-                vk = VK_SHIFT;
+                count++;
             }
-            else if (string.Equals(modifier, "Alt", StringComparison.OrdinalIgnoreCase))
+            if ((mask & KeyBindingHelper.ModAlt) != 0)
             {
-                vk = VK_MENU;
+                count++;
             }
-            else if (string.Equals(modifier, "Ctrl", StringComparison.OrdinalIgnoreCase))
+            if ((mask & KeyBindingHelper.ModShift) != 0)
             {
-                vk = VK_CONTROL;
+                count++;
             }
-            else
-            {
-                return false;
-            }
-
-            return (GetAsyncKeyState(vk) & 0x8000) != 0;
+            return count;
         }
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]

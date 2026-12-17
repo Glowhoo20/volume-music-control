@@ -12,6 +12,17 @@ import sys
 import threading
 import winreg
 
+from py.keybindings import (
+    DEFAULT_KEY_VOLUME_DOWN,
+    DEFAULT_KEY_VOLUME_MUTE,
+    DEFAULT_KEY_VOLUME_UP,
+    MOD_ALT,
+    MOD_CTRL,
+    MOD_NONE,
+    MOD_SHIFT,
+    normalize_binding,
+    parse_binding,
+)
 from py.media_info import MediaInfoProvider, ro_initialize_mta, ro_uninitialize
 from py.wasapi import MusicVolumeController, co_initialize, co_uninitialize
 
@@ -209,6 +220,8 @@ WM_APP = 0x8000
 
 WM_APP_TRAY = WM_APP + 1
 WM_APP_SHOW_OSD = WM_APP + 2
+WM_APP_RELOAD_CONFIG = WM_APP + 3
+WM_APP_SET_CAPTURE_MODE = WM_APP + 4
 
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
@@ -286,9 +299,10 @@ CMD_TOGGLE_ENABLED = 1001
 CMD_TOGGLE_OSD = 1002
 CMD_TOGGLE_MUTE = 1003
 CMD_TOGGLE_STARTUP = 1004
-CMD_OPEN_CONFIG = 1005
-CMD_RELOAD_CONFIG = 1006
-CMD_EXIT = 1007
+CMD_OPEN_SETTINGS = 1005
+CMD_OPEN_CONFIG = 1006
+CMD_RELOAD_CONFIG = 1007
+CMD_EXIT = 1008
 
 
 # ---------------------------------------------------------------------------
@@ -552,6 +566,17 @@ def _normalize_modifier(value: object) -> str:
     return "Shift"
 
 
+def _modifier_to_bit(modifier: str) -> int:
+    mod = modifier.lower()
+    if mod == "shift":
+        return MOD_SHIFT
+    if mod == "alt":
+        return MOD_ALT
+    if mod in ("ctrl", "control"):
+        return MOD_CTRL
+    return MOD_NONE
+
+
 def _clean_str_list(value: object, fallback: list[str]) -> list[str]:
     if not isinstance(value, list):
         return list(fallback)
@@ -563,11 +588,14 @@ def default_config() -> dict:
     """Return a fresh normalized default config dict matching config.json schema."""
     return {
         "StepPercent": 2,
-        "InterceptMute": False,
+        "InterceptMute": True,
         "FallbackToSystemVolume": False,
         "ShowOsd": True,
         "ShowTrackInOsd": True,
         "PassthroughModifier": "Shift",
+        "KeyVolumeUp": DEFAULT_KEY_VOLUME_UP,
+        "KeyVolumeDown": DEFAULT_KEY_VOLUME_DOWN,
+        "KeyVolumeMute": DEFAULT_KEY_VOLUME_MUTE,
         "TargetProcesses": list(DEFAULT_TARGET_PROCESSES),
         "MatchBrowserByWindowTitle": True,
         "BrowserProcesses": list(DEFAULT_BROWSER_PROCESSES),
@@ -587,11 +615,20 @@ def normalize_config(raw: object) -> dict:
     step_int = int(step)
     cfg["StepPercent"] = 2 if step_int < 1 else min(step_int, 100)
 
-    cfg["InterceptMute"] = bool(raw.get("InterceptMute", False))
+    cfg["InterceptMute"] = bool(raw.get("InterceptMute", True))
     cfg["FallbackToSystemVolume"] = bool(raw.get("FallbackToSystemVolume", False))
     cfg["ShowOsd"] = bool(raw.get("ShowOsd", True))
     cfg["ShowTrackInOsd"] = bool(raw.get("ShowTrackInOsd", True))
     cfg["PassthroughModifier"] = _normalize_modifier(raw.get("PassthroughModifier", "Shift"))
+    cfg["KeyVolumeUp"] = normalize_binding(
+        raw.get("KeyVolumeUp", DEFAULT_KEY_VOLUME_UP), VK_VOLUME_UP
+    )
+    cfg["KeyVolumeDown"] = normalize_binding(
+        raw.get("KeyVolumeDown", DEFAULT_KEY_VOLUME_DOWN), VK_VOLUME_DOWN
+    )
+    cfg["KeyVolumeMute"] = normalize_binding(
+        raw.get("KeyVolumeMute", DEFAULT_KEY_VOLUME_MUTE), VK_VOLUME_MUTE
+    )
     cfg["TargetProcesses"] = _clean_str_list(raw.get("TargetProcesses"), DEFAULT_TARGET_PROCESSES)
     cfg["MatchBrowserByWindowTitle"] = bool(raw.get("MatchBrowserByWindowTitle", True))
     cfg["BrowserProcesses"] = _clean_str_list(raw.get("BrowserProcesses"), DEFAULT_BROWSER_PROCESSES)
@@ -784,10 +821,17 @@ class TrayApplication:
         self._workspace_dir = workspace_dir
         self._launcher_path = os.path.join(workspace_dir, "volume_music_control.pyw")
         self._config_path = os.path.join(workspace_dir, "config.json")
-        self._config = load_config(self._config_path)
+        self._config: dict = {}
+        self._bind_up: tuple[int, int] = (VK_VOLUME_UP, MOD_NONE)
+        self._bind_down: tuple[int, int] = (VK_VOLUME_DOWN, MOD_NONE)
+        self._bind_mute: tuple[int, int] = (VK_VOLUME_MUTE, MOD_NONE)
+        self._intercept_mute: bool = True
+        self._passthrough_bit: int = MOD_SHIFT
+        self._apply_config(load_config(self._config_path))
 
         self._controller = MusicVolumeController()
         self._enabled = True
+        self._capture_paused = False
         self._stopping = False
         self._menu_open = False
 
@@ -1047,6 +1091,17 @@ class TrayApplication:
             self._show_osd_from_payload()
             return 0
 
+        if msg == WM_APP_RELOAD_CONFIG:
+            self._apply_config(load_config(self._config_path))
+            self._add_or_update_tray_icon(NIM_MODIFY)
+            return 0
+
+        if msg == WM_APP_SET_CAPTURE_MODE:
+            self._capture_paused = wparam != 0
+            if self._capture_paused:
+                self._swallowed_vks.clear()
+            return 0
+
         if msg in (WM_CLOSE, WM_ENDSESSION):
             self._shutdown()
             user32.PostQuitMessage(0)
@@ -1103,7 +1158,7 @@ class TrayApplication:
         if modifier.lower() == "none":
             return "Sistem Sesi Kısayolu: Kapalı"
         label = modifier if modifier else "Shift"
-        return f"{label} + Ses Tuşu = Sistem Sesi"
+        return f"{label} + Ses / Mute = Sistem Sesi"
 
     def _expected_startup_command(self) -> str:
         pythonw_path = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
@@ -1166,7 +1221,7 @@ class TrayApplication:
             )
             user32.AppendMenuW(
                 hmenu,
-                MF_STRING | (MF_CHECKED if cfg.get("InterceptMute", False) else MF_UNCHECKED),
+                MF_STRING | (MF_CHECKED if cfg.get("InterceptMute", True) else MF_UNCHECKED),
                 CMD_TOGGLE_MUTE,
                 "Sessize Alma Tuşunu da Yakala",
             )
@@ -1178,6 +1233,9 @@ class TrayApplication:
             )
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, hint_text)
+            user32.AppendMenuW(
+                hmenu, MF_STRING, CMD_OPEN_SETTINGS, "Ayarlar ve Tuş Atamaları..."
+            )
             user32.AppendMenuW(
                 hmenu, MF_STRING, CMD_OPEN_CONFIG, "Ayarları Aç (config.json)"
             )
@@ -1207,6 +1265,33 @@ class TrayApplication:
 
         self._handle_menu_command(cmd)
 
+    def _apply_config(self, cfg: dict) -> None:
+        """Store normalized config and pre-parse hook keybindings for zero-alloc hook checks."""
+        self._config = cfg
+        self._bind_up = parse_binding(cfg.get("KeyVolumeUp", DEFAULT_KEY_VOLUME_UP), VK_VOLUME_UP)
+        self._bind_down = parse_binding(
+            cfg.get("KeyVolumeDown", DEFAULT_KEY_VOLUME_DOWN), VK_VOLUME_DOWN
+        )
+        self._bind_mute = parse_binding(
+            cfg.get("KeyVolumeMute", DEFAULT_KEY_VOLUME_MUTE), VK_VOLUME_MUTE
+        )
+        self._intercept_mute = bool(cfg.get("InterceptMute", True))
+        self._passthrough_bit = _modifier_to_bit(cfg.get("PassthroughModifier", "Shift"))
+
+    def _open_settings_ui(self) -> None:
+        if not os.path.isfile(self._config_path):
+            save_config_safe(self._config_path, self._config)
+        pythonw_path = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.isfile(pythonw_path):
+            pythonw_path = sys.executable
+        try:
+            subprocess.Popen(
+                [pythonw_path, "-m", "py.settings_ui", self._config_path, str(self._tray_hwnd)],
+                cwd=self._workspace_dir,
+            )
+        except Exception:
+            pass
+
     def _handle_menu_command(self, cmd: int) -> None:
         if cmd == CMD_TOGGLE_ENABLED:
             self._enabled = not self._enabled
@@ -1214,15 +1299,17 @@ class TrayApplication:
         elif cmd == CMD_TOGGLE_OSD:
             updated = dict(self._config)
             updated["ShowOsd"] = not bool(updated.get("ShowOsd", True))
-            self._config = normalize_config(updated)
+            self._apply_config(normalize_config(updated))
             save_config_safe(self._config_path, self._config)
         elif cmd == CMD_TOGGLE_MUTE:
             updated = dict(self._config)
-            updated["InterceptMute"] = not bool(updated.get("InterceptMute", False))
-            self._config = normalize_config(updated)
+            updated["InterceptMute"] = not bool(updated.get("InterceptMute", True))
+            self._apply_config(normalize_config(updated))
             save_config_safe(self._config_path, self._config)
         elif cmd == CMD_TOGGLE_STARTUP:
             self._set_startup_enabled(not self._is_startup_enabled())
+        elif cmd == CMD_OPEN_SETTINGS:
+            self._open_settings_ui()
         elif cmd == CMD_OPEN_CONFIG:
             if not os.path.isfile(self._config_path):
                 save_config_safe(self._config_path, self._config)
@@ -1231,7 +1318,8 @@ class TrayApplication:
             except Exception:
                 pass
         elif cmd == CMD_RELOAD_CONFIG:
-            self._config = load_config(self._config_path)
+            self._apply_config(load_config(self._config_path))
+            self._add_or_update_tray_icon(NIM_MODIFY)
         elif cmd == CMD_EXIT:
             self._shutdown()
             user32.PostQuitMessage(0)
@@ -1252,21 +1340,9 @@ class TrayApplication:
             user32.UnhookWindowsHookEx(self._hook_handle)
             self._hook_handle = None
 
-    def _is_passthrough_held(self, modifier: str) -> bool:
-        mod = modifier.lower()
-        if mod == "shift":
-            vk = VK_SHIFT
-        elif mod == "alt":
-            vk = VK_MENU
-        elif mod in ("ctrl", "control"):
-            vk = VK_CONTROL
-        else:
-            return False
-        return (user32.GetAsyncKeyState(vk) & 0x8000) != 0
-
     def _ll_keyboard_proc(self, ncode: int, wparam: int, lparam: int) -> int:
         try:
-            if ncode < 0 or self._stopping:
+            if ncode < 0 or self._stopping or self._capture_paused or not self._enabled:
                 return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
 
             kb = KBDLLHOOKSTRUCT.from_address(lparam)
@@ -1274,35 +1350,75 @@ class TrayApplication:
                 return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
 
             vk = kb.vkCode
-            if vk not in (VK_VOLUME_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE):
-                return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
-
-            if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                cfg = self._config
-                if not self._enabled:
-                    return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
-                if vk == VK_VOLUME_MUTE and not cfg.get("InterceptMute", False):
-                    return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
-                if self._is_passthrough_held(cfg.get("PassthroughModifier", "Shift")):
-                    return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
-
-                self._swallowed_vks.add(vk)
-                with self._lock:
-                    if vk == VK_VOLUME_UP:
-                        self._pending_steps += 1
-                    elif vk == VK_VOLUME_DOWN:
-                        self._pending_steps -= 1
-                    else:
-                        self._pending_mute = True
-                self._worker_event.set()
-                return 1
 
             if wparam in (WM_KEYUP, WM_SYSKEYUP):
                 if vk in self._swallowed_vks:
                     self._swallowed_vks.discard(vk)
                     return 1
+                return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
 
-            return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
+            if wparam not in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
+
+            up_vk, up_mods = self._bind_up
+            down_vk, down_mods = self._bind_down
+            mute_vk, mute_mods = self._bind_mute
+
+            if vk != up_vk and vk != down_vk and (not self._intercept_mute or vk != mute_vk):
+                return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
+
+            cur_mods = MOD_NONE
+            if user32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
+                cur_mods |= MOD_CTRL
+            if user32.GetAsyncKeyState(VK_MENU) & 0x8000:
+                cur_mods |= MOD_ALT
+            if user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+                cur_mods |= MOD_SHIFT
+
+            action = 0  # 1 = up, -1 = down, 2 = mute
+            req_mods = MOD_NONE
+            best_spec = -1
+
+            if vk == up_vk and (cur_mods & up_mods) == up_mods:
+                spec = up_mods.bit_count()
+                if spec > best_spec:
+                    best_spec = spec
+                    action = 1
+                    req_mods = up_mods
+            if vk == down_vk and (cur_mods & down_mods) == down_mods:
+                spec = down_mods.bit_count()
+                if spec > best_spec:
+                    best_spec = spec
+                    action = -1
+                    req_mods = down_mods
+            if self._intercept_mute and vk == mute_vk and (cur_mods & mute_mods) == mute_mods:
+                spec = mute_mods.bit_count()
+                if spec > best_spec:
+                    best_spec = spec
+                    action = 2
+                    req_mods = mute_mods
+
+            if action == 0:
+                return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
+
+            passthrough_bit = self._passthrough_bit
+            if (
+                passthrough_bit != MOD_NONE
+                and (req_mods & passthrough_bit) == 0
+                and (cur_mods & passthrough_bit) != 0
+            ):
+                return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
+
+            self._swallowed_vks.add(vk)
+            with self._lock:
+                if action == 1:
+                    self._pending_steps += 1
+                elif action == -1:
+                    self._pending_steps -= 1
+                else:
+                    self._pending_mute = True
+            self._worker_event.set()
+            return 1
         except Exception:
             return user32.CallNextHookEx(self._hook_handle, ncode, wparam, lparam)
 

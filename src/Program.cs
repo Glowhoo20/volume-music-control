@@ -62,6 +62,7 @@ namespace VolumeMusicControl
         private readonly ToolStripMenuItem _interceptMuteItem;
         private readonly ToolStripMenuItem _startupItem;
         private readonly ToolStripMenuItem _modifierHintItem;
+        private SettingsForm _openSettingsForm;
 
         private readonly AutoResetEvent _workerWake;
         private readonly Thread _workerThread;
@@ -95,6 +96,7 @@ namespace VolumeMusicControl
             _modifierHintItem = new ToolStripMenuItem(FormatModifierHint(_config.PassthroughModifier));
             _modifierHintItem.Enabled = false;
 
+            ToolStripMenuItem settingsItem = new ToolStripMenuItem("Ayarlar ve Tuş Atamaları...", null, OnOpenSettings);
             ToolStripMenuItem openConfigItem = new ToolStripMenuItem("Ayarları Aç (config.json)", null, OnOpenConfig);
             ToolStripMenuItem reloadConfigItem = new ToolStripMenuItem("Ayarları Yenile", null, OnReloadConfig);
             ToolStripMenuItem exitItem = new ToolStripMenuItem("Çıkış", null, OnExit);
@@ -107,6 +109,7 @@ namespace VolumeMusicControl
             _menu.Items.Add(_startupItem);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_modifierHintItem);
+            _menu.Items.Add(settingsItem);
             _menu.Items.Add(openConfigItem);
             _menu.Items.Add(reloadConfigItem);
             _menu.Items.Add(new ToolStripSeparator());
@@ -122,8 +125,7 @@ namespace VolumeMusicControl
 
             _hook = new KeyboardHook();
             _hook.IsEnabled = true;
-            _hook.InterceptMute = _config.InterceptMute;
-            _hook.PassthroughModifier = _config.PassthroughModifier;
+            _hook.ApplyBindings(_config);
             _hook.VolumeKeyPressed += OnVolumeKeyPressed;
             _hook.Install();
 
@@ -369,7 +371,7 @@ namespace VolumeMusicControl
             }
 
             string label = string.IsNullOrWhiteSpace(modifier) ? "Shift" : modifier;
-            return label + " + Ses Tuşu = Sistem Sesi";
+            return label + " + Ses / Mute = Sistem Sesi";
         }
 
         private void OnToggleEnabled(object sender, EventArgs e)
@@ -390,7 +392,7 @@ namespace VolumeMusicControl
         {
             AppConfig cfg = _config;
             cfg.InterceptMute = !cfg.InterceptMute;
-            _hook.InterceptMute = cfg.InterceptMute;
+            _hook.ApplyBindings(cfg);
             SaveConfigSafe(cfg);
             SyncMenuCheckStates();
         }
@@ -408,6 +410,47 @@ namespace VolumeMusicControl
             }
 
             SyncMenuCheckStates();
+        }
+
+        private void OnOpenSettings(object sender, EventArgs e)
+        {
+            if (_openSettingsForm != null && !_openSettingsForm.IsDisposed)
+            {
+                if (_openSettingsForm.WindowState == FormWindowState.Minimized)
+                {
+                    _openSettingsForm.WindowState = FormWindowState.Normal;
+                }
+                _openSettingsForm.Activate();
+                return;
+            }
+
+            using (SettingsForm form = new SettingsForm(
+                _config,
+                delegate(bool paused)
+                {
+                    _hook.IsCapturePaused = paused;
+                }))
+            {
+                _openSettingsForm = form;
+                try
+                {
+                    DialogResult result = form.ShowDialog();
+                    if (result == DialogResult.OK && form.ResultConfig != null)
+                    {
+                        _config = form.ResultConfig;
+                        SaveConfigSafe(_config);
+                        _hook.ApplyBindings(_config);
+                        SyncMenuCheckStates();
+                    }
+                }
+                finally
+                {
+                    _hook.IsCapturePaused = false;
+                    _openSettingsForm = null;
+                }
+            }
+
+            TrimWorkingSet();
         }
 
         private void OnOpenConfig(object sender, EventArgs e)
@@ -431,8 +474,7 @@ namespace VolumeMusicControl
         {
             AppConfig reloaded = AppConfig.Load(_configPath);
             _config = reloaded;
-            _hook.InterceptMute = reloaded.InterceptMute;
-            _hook.PassthroughModifier = reloaded.PassthroughModifier;
+            _hook.ApplyBindings(reloaded);
             SyncMenuCheckStates();
         }
 
@@ -462,6 +504,11 @@ namespace VolumeMusicControl
             }
 
             _stopping = true;
+
+            if (_openSettingsForm != null && !_openSettingsForm.IsDisposed)
+            {
+                _openSettingsForm.Close();
+            }
 
             _hook.VolumeKeyPressed -= OnVolumeKeyPressed;
             _hook.Dispose();

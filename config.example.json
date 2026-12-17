@@ -1,10 +1,13 @@
 {
   "StepPercent": 2,
-  "InterceptMute": false,
+  "InterceptMute": true,
   "FallbackToSystemVolume": false,
   "ShowOsd": true,
   "ShowTrackInOsd": true,
   "PassthroughModifier": "Shift",
+  "KeyVolumeUp": "VolumeUp",
+  "KeyVolumeDown": "VolumeDown",
+  "KeyVolumeMute": "VolumeMute",
   "TargetProcesses": [
     "spotify",
     "youtube music",
